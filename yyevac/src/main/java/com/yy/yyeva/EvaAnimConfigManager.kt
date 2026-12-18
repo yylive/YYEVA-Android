@@ -142,12 +142,43 @@ class EvaAnimConfigManager(var playerEva: EvaAnimPlayer) {
             when {
                 file != null && file.exists() -> Mp4MetadataReader.readMergeInfo(file.inputStream())
                 evaFileContainer is EvaAssetsEvaFileContainer -> {
-                    Mp4MetadataReader.readMergeInfo(evaFileContainer.assetFd.createInputStream())
+                    // 不能走 assetFd.createInputStream()：Android 12+ 它与容器长期持有的 assetFd
+                    // 共享底层 fd，Mp4MetadataReader 读完 close 会连带把 assetFd 关成 -1，
+                    // 随后 EvaHardDecoder 拿它喂 MediaExtractor 时重试全部失败报 EXTRACTOR_EXC
+                    // （实测 Android 16 卸载重装首启动必现，播放失败后被上游永久标记不再重试）。
+                    // 改走 AssetManager.open 的独立流读全量字节，关闭时与 assetFd 互不影响。
+                    readAllBytesFromRandomRead(evaFileContainer)
+                        ?.let { Mp4MetadataReader.readMergeInfo(it) }
                 }
                 else -> null
             }
         } catch (e: Exception) {
             ELog.e(TAG, "readMergeInfo failed: $e", e)
+            null
+        }
+    }
+
+    /**
+     * 用 [IEvaFileContainer] 的随机读流（assets 容器内部每次 [IEvaFileContainer.startRandomRead]
+     * 重新 AssetManager.open，独立于 assetFd）读全量字节。读完无论成败都关闭流，避免 fd 泄漏。
+     */
+    private fun readAllBytesFromRandomRead(container: IEvaFileContainer): ByteArray? {
+        return try {
+            container.startRandomRead()
+            try {
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(8192)
+                while (true) {
+                    val n = container.read(buf, 0, buf.size)
+                    if (n <= 0) break
+                    out.write(buf, 0, n)
+                }
+                out.toByteArray()
+            } finally {
+                container.closeRandomRead()
+            }
+        } catch (e: Exception) {
+            ELog.e(TAG, "readAllBytes failed: $e", e)
             null
         }
     }
